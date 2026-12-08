@@ -54,10 +54,17 @@ def read_ref(repo: str, ref: str, runner) -> Optional[dict]:
 
 
 def acquire(repo: str, pr: int, run_id: str, digest: str, head_sha: str, runner,
-            merge_base_sha: str = "") -> str:
-    """'ok', 'held' or 'unknown' (ambiguous create whose result could not be read back)."""
-    payload = {"run_id": run_id, "digest": digest, "created_at": int(time.time()),
-               "head_sha": head_sha, "merge_base_sha": merge_base_sha}
+            merge_base_sha: str, *, attempt_id: str) -> str:
+    """'ok', 'held' or 'unknown' (ambiguous create whose result could not be read back).
+
+    Ownership is per publish attempt (`attempt_id`, unique per publisher
+    invocation), never per artifact: two publishers of the same artifact
+    share a run_id but not an attempt_id."""
+    if not re.fullmatch(r"[0-9a-f]{32}", attempt_id or ""):
+        raise ValueError("attempt_id must be 32 hex characters")
+    payload = {"run_id": run_id, "attempt_id": attempt_id, "digest": digest,
+               "created_at": int(time.time()), "head_sha": head_sha,
+               "merge_base_sha": merge_base_sha}
     try:
         _create_tagged_ref(repo, lock_ref(pr), head_sha, payload, runner)
         return "ok"
@@ -72,19 +79,19 @@ def acquire(repo: str, pr: int, run_id: str, digest: str, head_sha: str, runner,
             return "unknown"
         if cur is None:
             return "unknown"
-        return "ok" if cur.get("run_id") == run_id else "held"
+        return "ok" if cur.get("attempt_id") == attempt_id else "held"
 
 
 def owner(repo: str, pr: int, runner) -> Optional[dict]:
     return read_ref(repo, lock_ref(pr), runner)
 
 
-def release(repo: str, pr: int, run_id: str, runner) -> str:
-    """'ok', 'not_owner', 'absent' or 'unknown'. Never deletes another run's lock."""
+def release(repo: str, pr: int, attempt_id: str, runner) -> str:
+    """'ok', 'not_owner', 'absent' or 'unknown'. Never deletes another attempt's lock."""
     cur = owner(repo, pr, runner)
     if cur is None:
         return "absent"
-    if cur.get("run_id") != run_id:
+    if not attempt_id or cur.get("attempt_id") != attempt_id:
         return "not_owner"
     try:
         gh.api(f"repos/{repo}/git/refs/{lock_ref(pr)}", runner, method="DELETE")

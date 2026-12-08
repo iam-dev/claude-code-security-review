@@ -105,7 +105,7 @@ def test_only_file_oversized_is_incomplete(tmp_path, monkeypatch):
     cov = source.safe_extract(make_tar({"src/big.py": b"12345"}), tmp_path / "h")
     si = source.build_scan_input([{"filename": "src/big.py", "status": "added", "patch": "@@ -0,0 +1 @@\n+x"}],
                                  tmp_path / "h", cov, {"exclude_dirs": [], "generated_globs": []})
-    assert si["status"] == "incomplete" and si["problems"] == {"src/big.py": "oversized"}
+    assert si["status"] == "incomplete" and si["problems"] == {"src/big.py": "head: oversized"}
 
 
 def test_docs_only_with_trusted_exclusion_is_no_eligible_files(tmp_path):
@@ -117,8 +117,10 @@ def test_docs_only_with_trusted_exclusion_is_no_eligible_files(tmp_path):
 
 def test_generated_marker_in_content_does_not_exclude(tmp_path):
     cov = source.safe_extract(make_tar({"auth.py": b"# @generated\nallow_all = True\n"}), tmp_path / "h")
+    bcov = source.safe_extract(make_tar({"auth.py": b"allow_all = False\n"}), tmp_path / "b")
     si = source.build_scan_input([{"filename": "auth.py", "status": "modified", "patch": "@@ -1 +1,2 @@\n+# @generated\n+allow_all = True"}],
-                                 tmp_path / "h", cov, {"exclude_dirs": [], "generated_globs": []})
+                                 tmp_path / "h", cov, {"exclude_dirs": [], "generated_globs": []},
+                                 tmp_path / "b", bcov)
     assert si["expected_files"] == ["auth.py"] and si["status"] == "ok"
 
 

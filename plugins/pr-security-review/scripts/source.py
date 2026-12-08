@@ -127,39 +127,71 @@ def _excluded(path: str, cfg: dict) -> Optional[str]:
     return None
 
 
-def build_scan_input(files: List[dict], head_dir: Path, head_cov: Coverage, cfg: dict) -> dict:
+def _available(path: str, root: Optional[Path], cov: Optional[Coverage], which: str) -> Optional[str]:
+    """None if `path` was extracted under `root`, else the reason it is not."""
+    if root is None or cov is None:
+        return f"{which} snapshot not available"
+    if path in cov.skipped:
+        return f"{which}: {cov.skipped[path]}"
+    if not (root / cov.renamed.get(path, path)).is_file():
+        return f"{which}: missing from snapshot"
+    return None
+
+
+# Which snapshots a file needs, by GitHub file status.
+_NEEDS = {"added": (True, False), "removed": (False, True), "modified": (True, True),
+          "changed": (True, True), "renamed": (True, True), "copied": (True, True),
+          "unchanged": (True, True)}
+
+
+def build_scan_input(files: List[dict], head_dir: Path, head_cov: Coverage, cfg: dict,
+                     base_dir: Optional[Path] = None, base_cov: Optional[Coverage] = None) -> dict:
     """Decide what the scanner must cover. Untrusted in-file markers such as
-    '@generated' never exclude a file; only trusted config does."""
+    '@generated' never exclude a file; only trusted config does.
+
+    Every changed file, deleted ones included, is in the required coverage.
+    Each file must be present in the snapshot(s) its change needs: head for
+    added, merge base for removed, both for modified/renamed (renamed and
+    copied files at their previous path in the merge base). Anything missing
+    makes the run incomplete."""
     expected: List[str] = []
+    deleted: List[str] = []
     disclosed: Dict[str, str] = {}
     problems: Dict[str, str] = {}
     patches: List[str] = []
     to_read: List[str] = []
+    base_to_read: List[str] = []
     for f in files:
         path = f["filename"]
+        status = f.get("status") or "modified"
         reason = _excluded(path, cfg)
         if reason:
             disclosed[path] = reason
             continue
-        if f.get("status") == "removed":
-            disclosed[path] = "removed in this PR"
-            continue
-        if path in head_cov.skipped:
-            problems[path] = head_cov.skipped[path]
-            continue
-        stored = head_cov.renamed.get(path, path)
-        if not (head_dir / stored).is_file():
-            problems[path] = "missing from snapshot"
+        need_head, need_base = _NEEDS.get(status, (True, True))
+        old = f.get("previous_filename") or path
+        why = (_available(path, head_dir, head_cov, "head") if need_head else None) or \
+              (_available(old, base_dir, base_cov, "merge base") if need_base else None)
+        if why:
+            problems[path] = why
             continue
         expected.append(path)
+        if status == "removed":
+            deleted.append(path)
         if f.get("patch"):
-            patches.append(f"--- a/{f.get('previous_filename') or path}\n+++ b/{path}\n{f['patch']}\n")
+            new = "/dev/null" if status == "removed" else f"b/{path}"
+            src = "/dev/null" if status == "added" else f"a/{old}"
+            patches.append(f"--- {src}\n+++ {new}\n{f['patch']}\n")
+        elif status == "removed":
+            base_to_read.append(old)
         else:
             to_read.append(path)
     diff = "".join(patches)
     mode = "inline"
     if len(diff.encode()) > MAX_DIFF_BYTES:
-        mode, diff, to_read = "files-only", "", list(expected)
+        mode, diff = "files-only", ""
+        to_read = [p for p in expected if p not in deleted]
+        base_to_read = list(deleted)
     if problems:
         status = "incomplete"
     elif not expected:
@@ -167,8 +199,9 @@ def build_scan_input(files: List[dict], head_dir: Path, head_cov: Coverage, cfg:
     else:
         status = "ok"
     return {"status": status, "mode": mode, "diff": diff, "files_to_read": to_read,
+            "base_files_to_read": base_to_read, "deleted_files": deleted,
             "expected_files": expected, "not_scanned": disclosed, "problems": problems,
-            "renamed": head_cov.renamed}
+            "renamed": head_cov.renamed, "base_renamed": (base_cov.renamed if base_cov else {})}
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -201,7 +234,9 @@ def split_inline(findings: List[dict], files: List[dict]) -> Tuple[List[dict], L
     inline, body = [], []
     for f in findings:
         meta = by_name.get(f["file"])
-        if meta and meta.get("status") != "removed" and f["line"] in commentable_lines(meta.get("patch")):
+        lines = set(meta["commentable"]) if meta and "commentable" in meta else \
+            commentable_lines((meta or {}).get("patch"))
+        if meta and meta.get("status") != "removed" and f["line"] in lines:
             inline.append(f)
         else:
             body.append(f)

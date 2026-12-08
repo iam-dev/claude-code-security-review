@@ -4,6 +4,7 @@ authenticated `gh`, never from a Claude analysis session.
   python3 publish.py publish ARTIFACT.json [--dry-run] [--best-effort]
   python3 publish.py reconcile OWNER/REPO N
   python3 publish.py repair OWNER/REPO N --run-id ID --confirm-stopped TEXT
+        [--abandon-unresolved "I accept that a duplicate review may be posted"]
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import json
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +31,7 @@ EVENT = "COMMENT"
 CAP = 5
 CAP_LINE = "Review limit reached (5/5): human reconcile needed."
 REPAIR_WAIT_MINUTES = 15
+ABANDON_ACK = "I accept that a duplicate review may be posted"
 BEST_EFFORT_WARNING = ("best-effort mode: no ledger refs, so duplicate prevention and "
                        "the 5-review cap are NOT guaranteed")
 
@@ -98,18 +101,25 @@ def publish(art: dict, runner: gh.Runner = gh.default_runner, allowlist: Optiona
         entry = config.entry(repo, allowlist)
     except config.NotAllowed as exc:
         return {"status": "invalid_artifact", "errors": [str(exc)]}
-    if snap.is_fork(s) and not entry["forks"]:
+    # Never trust security-sensitive fields from the artifact: re-derive them.
+    live = snap.live_identity(s, runner)
+    if live["state"] != "ok":
+        return {"status": live["state"]}
+    mismatch = [k for k in ("head_repo", "merge_base_sha") if live[k] != getattr(s, k)]
+    if mismatch:
+        return {"status": "invalid_artifact",
+                "errors": [f"snapshot.{k} does not match GitHub" for k in mismatch]}
+    if live["head_repo"].lower() != repo.lower() and not entry["forks"]:
         return {"status": "invalid_artifact", "errors": ["fork PRs are not allowed for this repo"]}
-    state = snap.current_state(s, runner)
-    if state != "ok":
-        return {"status": state}
     if dry_run:
         return {"status": "dry_run", "review": build_review(art, 1)}
     pid = _publisher_id(entry, runner)
     if best_effort:
         return _publish_best_effort(art, s, pid, runner)
 
-    lock = ledger.acquire(repo, pr, art["run_id"], art["digest"], s.head_sha, runner, s.merge_base_sha)
+    attempt_id = uuid.uuid4().hex
+    lock = ledger.acquire(repo, pr, art["run_id"], art["digest"], s.head_sha, runner,
+                          s.merge_base_sha, attempt_id=attempt_id)
     if lock == "held":
         return {"status": "claimed_elsewhere"}
     if lock == "unknown":
@@ -117,7 +127,7 @@ def publish(art: dict, runner: gh.Runner = gh.default_runner, allowlist: Optiona
 
     def done(result: dict, release: bool = True) -> dict:
         if release:
-            rel = ledger.release(repo, pr, art["run_id"], runner)
+            rel = ledger.release(repo, pr, attempt_id, runner)
             if rel == "unknown":
                 result = {**result, "status": "publication_unknown" if result["status"].startswith("completed") else result["status"],
                           "note": "lock delete outcome unknown"}
@@ -185,12 +195,19 @@ def _publish_best_effort(art: dict, s: snap.Snapshot, pid: int, runner) -> dict:
 
 def repair(repo: str, pr: int, run_id: str, confirm_stopped: str,
            runner: gh.Runner = gh.default_runner, allowlist: Optional[Path] = None,
-           now: Optional[float] = None, wait_minutes: int = REPAIR_WAIT_MINUTES) -> dict:
-    """Supervised recovery of a lock left by `run_id`. Requires the owner's
-    statement that the original session has stopped, and waits so that an
-    outstanding server-side POST can land before deciding."""
+           now: Optional[float] = None, wait_minutes: int = REPAIR_WAIT_MINUTES,
+           abandon_ack: Optional[str] = None) -> dict:
+    """Supervised recovery of a lock left by `run_id`.
+
+    Releases the lock only when the outcome is established: a valid review for
+    the run exists on the commit the lock recorded (its record is written
+    first). If no such review is visible, the POST may still land, so the lock
+    is kept unless the owner passes `abandon_ack` == ABANDON_ACK, accepting
+    that a duplicate review may be posted."""
     if not confirm_stopped or not confirm_stopped.strip():
         return {"status": "refused", "reason": "--confirm-stopped is required"}
+    if abandon_ack is not None and abandon_ack != ABANDON_ACK:
+        return {"status": "refused", "reason": f"--abandon-unresolved must be exactly: {ABANDON_ACK}"}
     entry = config.entry(repo, allowlist)
     pid = _publisher_id(entry, runner)
     lock = ledger.owner(repo, pr, runner)
@@ -201,22 +218,35 @@ def repair(repo: str, pr: int, run_id: str, confirm_stopped: str,
     age_min = ((now or time.time()) - int(lock.get("created_at", 0))) / 60
     if age_min < wait_minutes:
         return {"status": "refused", "reason": f"lock is {age_min:.0f} min old; wait {wait_minutes} min"}
+    attempt_id = lock.get("attempt_id", "")
     rec_status, recs = ledger.records(repo, pr, pid, runner)
     review = ledger.find_review_for_run(repo, pr, run_id, pid, runner)
+    if review is None:
+        if abandon_ack != ABANDON_ACK:
+            return {"status": "publication_unknown",
+                    "reason": "no review for this run is visible; the original POST may still land. "
+                              "Lock kept. Re-run later, or pass --abandon-unresolved to accept duplicate risk."}
+        rel = ledger.release(repo, pr, attempt_id, runner)
+        return {"status": "abandoned" if rel == "ok" else "publication_unknown",
+                "actions": [f"lock release: {rel}"], "warning": "duplicate review risk accepted by owner"}
+    if review.get("commit_id") != lock.get("head_sha"):
+        return {"status": "needs_reconciliation",
+                "reason": "review commit does not match the commit recorded in the lock; lock kept"}
     actions = []
-    if review is not None:
+    if not any(r.get("run_id") == run_id for r in recs):
+        if rec_status != "ok":
+            return {"status": "needs_reconciliation", "reason": "existing records are inconsistent; lock kept"}
         k = int(ledger.MARKER_RE.findall(review["body"])[-1][1])
-        if not any(r.get("run_id") == run_id for r in recs):
-            if k != len(recs) + 1:
-                return {"status": "refused", "reason": f"review number {k} does not follow {len(recs)} records"}
-            rec = {"run_id": run_id, "digest": lock.get("digest"), "review_id": review["id"],
-                   "head_sha": review["commit_id"], "merge_base_sha": lock.get("merge_base_sha"), "k": k}
-            if ledger.write_record(repo, pr, k, rec, runner) != "ok":
-                return {"status": "publication_unknown", "reason": "record write unknown"}
-            actions.append(f"wrote record-{k}")
-    rel = ledger.release(repo, pr, run_id, runner)
+        if k != len(recs) + 1:
+            return {"status": "refused", "reason": f"review number {k} does not follow {len(recs)} records"}
+        rec = {"run_id": run_id, "digest": lock.get("digest"), "review_id": review["id"],
+               "head_sha": lock.get("head_sha"), "merge_base_sha": lock.get("merge_base_sha"), "k": k}
+        if ledger.write_record(repo, pr, k, rec, runner) != "ok":
+            return {"status": "publication_unknown", "reason": "record write unknown; lock kept"}
+        actions.append(f"wrote record-{k}")
+    rel = ledger.release(repo, pr, attempt_id, runner)
     actions.append(f"lock release: {rel}")
-    return {"status": "repaired", "actions": actions}
+    return {"status": "repaired" if rel == "ok" else "publication_unknown", "actions": actions}
 
 
 def main(argv=None, runner: gh.Runner = gh.default_runner) -> int:
@@ -234,6 +264,8 @@ def main(argv=None, runner: gh.Runner = gh.default_runner) -> int:
     q.add_argument("pr", type=int)
     q.add_argument("--run-id", required=True)
     q.add_argument("--confirm-stopped", required=True)
+    q.add_argument("--abandon-unresolved", default=None,
+                   help=f"exact text: {ABANDON_ACK!r}")
     a = ap.parse_args(argv)
     if a.cmd == "publish":
         art = json.loads(Path(a.artifact).read_text())
@@ -244,10 +276,11 @@ def main(argv=None, runner: gh.Runner = gh.default_runner) -> int:
         entry = config.entry(a.repo)
         res = ledger.reconcile(a.repo, a.pr, _publisher_id(entry, runner), runner)
     else:
-        res = repair(a.repo, a.pr, a.run_id, a.confirm_stopped, runner)
+        res = repair(a.repo, a.pr, a.run_id, a.confirm_stopped, runner,
+                     abandon_ack=a.abandon_unresolved)
     print(json.dumps(res, indent=2, default=str))
     st = res.get("status", "")
-    return 0 if st.startswith("completed") or st in ("dry_run", "repaired") or a.cmd == "reconcile" else \
+    return 0 if st.startswith("completed") or st in ("dry_run", "repaired", "abandoned") or a.cmd == "reconcile" else \
         5 if st == "publication_unknown" else 3
 
 

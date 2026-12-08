@@ -84,10 +84,10 @@ def prepare(repo: str, pr: int, runner: gh.Runner = gh.default_runner,
     (d / "out" / "scanner").mkdir(parents=True)
     try:
         head_cov = source.fetch(repo, s.head_sha, d / "head", runner)
-        source.fetch(repo, s.merge_base_sha, d / "base", runner)
+        base_cov = source.fetch(repo, s.merge_base_sha, d / "base", runner)
     except source.SourceError as exc:
         return {"status": "incomplete", "reason": str(exc), "run_dir": str(d)}
-    si = source.build_scan_input(list(s.files), d / "head", head_cov, cfg)
+    si = source.build_scan_input(list(s.files), d / "head", head_cov, cfg, d / "base", base_cov)
     meta = {"run_id": s.run_id, "created_at": int(time.time()), "snapshot": s.to_dict(),
             "exclude_dirs": cfg["exclude_dirs"], "scan_input": si}
     (d / "run.json").write_text(json.dumps(meta, indent=2))
@@ -110,10 +110,13 @@ def _scan(d: Path, meta: dict):
     found, errors = fnd.validate_scan(raw, meta["scan_input"]["expected_files"])
     if len(found) > MAX_FINDINGS:
         errors.append(f"more than {MAX_FINDINGS} findings")
-    head = d / "head"
-    renamed = meta["scan_input"].get("renamed", {})
+    si = meta["scan_input"]
+    deleted = set(si.get("deleted_files", []))
     for i, f in enumerate(found):
-        p = head / renamed.get(f["file"], f["file"])
+        if f["file"] in deleted:
+            p = d / "base" / si.get("base_renamed", {}).get(f["file"], f["file"])
+        else:
+            p = d / "head" / si.get("renamed", {}).get(f["file"], f["file"])
         try:
             lines = p.read_text(errors="replace").split("\n")
             line_text = lines[f["line"] - 1] if f["line"] <= len(lines) else ""
@@ -133,8 +136,11 @@ def list_findings(run_dir: str) -> dict:
         return {"status": "incomplete", "count": 0, "indices": [], "reason": str(exc)}
     if errors:
         return {"status": "incomplete", "count": 0, "indices": [], "errors": len(errors)}
-    for i in range(len(found)):
-        (d / "out" / f"verifier-{i}").mkdir(exist_ok=True)
+    for i, f in enumerate(found):
+        vd = d / "out" / f"verifier-{i}"
+        vd.mkdir(exist_ok=True)
+        (vd / "finding.json").write_text(json.dumps(
+            {"index": i, "finding_sha256": fnd.finding_digest(f), "finding": f}, indent=2))
     return {"status": "ok", "count": len(found), "indices": list(range(len(found)))}
 
 
@@ -161,6 +167,9 @@ def finalize(run_dir: str) -> dict:
                     v, _err = fnd.validate_verdict(_load_json(d / "out" / f"verifier-{i}" / "verdict.json",
                                                               MAX_VERDICT_BYTES))
                 except (RunError, ValueError):
+                    v = None
+                # a verdict counts only for the exact finding it was given
+                if v is not None and v.get("finding_sha256") != fnd.finding_digest(found[i]):
                     v = None
                 verdicts.append(v)
             kept, _excluded, status = fnd.apply(found, verdicts, meta.get("exclude_dirs", []))

@@ -82,3 +82,18 @@ def current_state(s: Snapshot, runner: gh.Runner) -> str:
 
 def is_fork(s: Snapshot) -> bool:
     return s.head_repo.lower() != s.repo.lower()
+
+
+def live_identity(s: Snapshot, runner: gh.Runner) -> dict:
+    """Security-sensitive snapshot fields read fresh from GitHub, for the
+    trusted publisher to compare against an artifact. Never trusts `s` beyond
+    repo, pr and the SHAs it asks about."""
+    now = _pr(s.repo, s.pr, runner)
+    if now["state"] != "open":
+        return {"state": "pr_closed"}
+    if now["head"]["sha"] != s.head_sha or now["base"]["sha"] != s.base_sha:
+        return {"state": "stale_snapshot"}
+    cmp = gh.api(f"repos/{s.repo}/compare/{s.base_sha}...{s.head_sha}", runner)
+    return {"state": "ok",
+            "head_repo": (now["head"].get("repo") or {}).get("full_name") or "",
+            "merge_base_sha": cmp["merge_base_commit"]["sha"]}

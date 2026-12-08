@@ -121,7 +121,7 @@ def test_lock_never_auto_released(fake, allowlist):
 
 
 def test_release_only_by_owner(fake):
-    assert ledger.acquire(REPO, 7, "a" * 32, "d", HEAD, fake) == "ok"
+    assert ledger.acquire(REPO, 7, "r" * 32, "d", HEAD, fake, MBASE, attempt_id="a" * 32) == "ok"
     assert ledger.release(REPO, 7, "b" * 32, fake) == "not_owner"
     assert "pr-security-review/pr-7/publish-lock" in fake.refs
 

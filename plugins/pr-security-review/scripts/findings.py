@@ -208,6 +208,14 @@ def validate_scan(obj: Any, expected_files: List[str]) -> Tuple[List[dict], List
     return findings, errors
 
 
+def finding_digest(f: dict) -> str:
+    """SHA-256 of the canonical JSON of one scanner finding; binds a verdict
+    to the exact finding it judged."""
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(f, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def validate_verdict(obj: Any) -> Tuple[Optional[dict], Optional[str]]:
     if not isinstance(obj, dict):
         return None, "verdict is not an object"

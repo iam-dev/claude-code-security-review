@@ -37,7 +37,8 @@ def test_end_to_end_get_only(env):
     d = prepared(fake)
     write(d, "out/scanner/scan.json", scan([finding()]))
     assert run.list_findings(d) == {"status": "ok", "count": 1, "indices": [0]}
-    write(d, "out/verifier-0/verdict.json", verdict())
+    bound = json.load(open(os.path.join(d, "out/verifier-0/finding.json")))
+    write(d, "out/verifier-0/verdict.json", {**verdict(), "finding_sha256": bound["finding_sha256"]})
     out = run.finalize(d)
     assert out["status"] == "ready_with_findings" and out["counts"]["blocker"] == 1
     assert fake.writes() == []
