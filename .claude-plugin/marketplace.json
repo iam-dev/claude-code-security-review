@@ -1,0 +1,15 @@
+{
+  "name": "iam-dev-security",
+  "owner": {
+    "name": "iam-dev"
+  },
+  "metadata": {
+    "description": "Keyless, comment-only PR security review plugin"
+  },
+  "plugins": [
+    {
+      "name": "pr-security-review",
+      "source": "./plugins/pr-security-review"
+    }
+  ]
+}

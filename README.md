@@ -147,6 +147,14 @@ The default `/security-review` command is designed to work well in most cases, b
 1. Copy the [`security-review.md`](https://github.com/anthropics/claude-code-security-review/blob/main/.claude/commands/security-review.md?plain=1) file from this repository to your project's `.claude/commands/` folder. 
 2. Edit `security-review.md` to customize the security analysis. For example, you could add additional organization-specific directions to the false positive filtering instructions. 
 
+## Keyless mode (Claude subscription, no API key)
+
+A Claude Code plugin in `plugins/pr-security-review` runs the same review on a Claude subscription and hands you a review artifact to publish yourself. See [docs/keyless-mode.md](docs/keyless-mode.md).
+
+```
+/plugin install pr-security-review --marketplace iam-dev/claude-code-security-review
+```
+
 ## Custom Scanning Configuration
 
 It is also possible to configure custom scanning and false positive filtering instructions, see the [`docs/`](docs/) folder for more details.  

@@ -1,0 +1,6 @@
+{
+  "name": "pr-security-review",
+  "version": "0.1.0",
+  "description": "Keyless, comment-only PR security reviews",
+  "author": {"name": "iam-dev"}
+}
