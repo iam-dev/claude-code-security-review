@@ -10,6 +10,8 @@ __pycache__/
 # Output files
 *.csv
 *.json
+!.claude-plugin/marketplace.json
+!plugins/*/.claude-plugin/plugin.json
 security_report.*
 
 # Virtual environments

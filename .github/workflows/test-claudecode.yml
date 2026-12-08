@@ -44,6 +44,15 @@ jobs:
           export PYTHONPATH="${PYTHONPATH}:${PWD}"
           pytest claudecode -v --cov=claudecode --cov-report=term-missing
 
+      - name: Validate plugin manifests
+        run: |
+          claude plugin validate . --strict
+          claude plugin validate plugins/pr-security-review --strict
+
+      - name: Run keyless plugin tests
+        run: |
+          pytest plugins/pr-security-review/tests -v -c /dev/null
+
       - name: Install Bun
         uses: oven-sh/setup-bun@b7a1c7ccf290d58743029c4f6903da283811b979 # v2.1.0 pinned to commit hash
         with:
